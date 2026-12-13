@@ -61,6 +61,19 @@ const mutations = {
       if (!conn.preferredMountPoint) {
         conn.preferredMountPoint = null
       }
+
+      // reliable auto connect
+      if (conn.advanced.fallbackMountPoint === undefined) {
+        conn.advanced.fallbackMountPoint = false
+      }
+
+      if (conn.activeMountPoint === undefined) {
+        conn.activeMountPoint = null
+      }
+
+      if (conn.statusMessage === undefined) {
+        conn.statusMessage = ''
+      }
     })
   }
 }

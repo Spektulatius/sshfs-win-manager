@@ -4,7 +4,8 @@ const state = {
     startupWithOS: true,
     displayTrayMessageOnClose: true,
     processTrackTimeout: 15,
-    showDebugPanel: false
+    showDebugPanel: false,
+    healthCheck: true
   }
 }
 
@@ -19,7 +20,14 @@ const mutations = {
       startupWithOS: true,
       displayTrayMessageOnClose: true,
       processTrackTimeout: 15,
-      showDebugPanel: false
+      showDebugPanel: false,
+      healthCheck: true
+    }
+  },
+
+  MIGRATE_SETTINGS (state) {
+    if (state.settings.healthCheck === undefined) {
+      state.settings = { ...state.settings, healthCheck: true }
     }
   }
 }
@@ -31,6 +39,10 @@ const actions = {
 
   RESET_SETTINGS ({ commit }) {
     commit('RESET_SETTINGS')
+  },
+
+  APPLY_SETTINGS_MIGRATIONS ({ commit }) {
+    commit('MIGRATE_SETTINGS')
   }
 }
 

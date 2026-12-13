@@ -23,14 +23,18 @@
         <span class="sep">•</span>
         {{conn.folder}}
       </div>
+
+      <div v-if="conn.statusMessage" class="status-message" :class="{ 'warning': isWaiting }">
+        {{conn.statusMessage}}
+      </div>
     </div>
 
     <div class="controls">
-      <button v-show="isConnected" @click="$emit('open', conn.mountPoint === 'auto' ? conn.preferredMountPoint : conn.mountPoint)">
+      <button v-show="isConnected" @click="$emit('open', openPath)">
         <Icon icon="openFolder"/>
       </button>
 
-      <button v-show="showConnectButton" :class="{ 'success': isConnected, 'connecting-disconnecting': isConnectingOrDisconnecting }" :disabled="isConnectingOrDisconnecting" @click="$emit(isConnected ? 'disconnect' : 'connect', conn)">
+      <button v-show="showConnectButton" v-tooltip="isWaiting ? 'Stop reconnecting' : ''" :class="{ 'success': isConnected, 'warning': isWaiting, 'connecting-disconnecting': isConnectingOrDisconnecting }" :disabled="isConnectingOrDisconnecting" @click="$emit(isConnected || isWaiting ? 'disconnect' : 'connect', conn)">
         <svg v-show="isConnectingOrDisconnecting" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
           <circle cx="50" cy="50" fill="none" stroke-width="10" r="35" stroke-dasharray="164.93361431346415 56.97787143782138" transform="rotate(108.558 50 50)">
             <animateTransform attributeName="transform" type="rotate" repeatCount="indefinite" dur="1s" values="0 50 50;360 50 50" keyTimes="0;1"></animateTransform>
@@ -87,12 +91,21 @@ export default {
       return this.conn.status === 'connecting' || this.conn.status === 'disconnecting'
     },
 
+    // not connected, but an automatic reconnect attempt is scheduled
+    isWaiting () {
+      return this.conn.status === 'waiting'
+    },
+
+    isBusy () {
+      return this.isConnected || this.isConnectingOrDisconnecting || this.isWaiting
+    },
+
     showConnectButton () {
-      return this.mode === 'none' || this.isConnected || this.isConnectingOrDisconnecting
+      return this.mode === 'none' || this.isBusy
     },
 
     isEditing () {
-      return this.mode === 'edit' && !this.isConnected && !this.isConnectingOrDisconnecting
+      return this.mode === 'edit' && !this.isBusy
     },
 
     showMoveGrip () {
@@ -100,12 +113,18 @@ export default {
     },
 
     showDeleteButton () {
-      return this.mode === 'delete' && !this.isConnected && !this.isConnectingOrDisconnecting
+      return this.mode === 'delete' && !this.isBusy
+    },
+
+    openPath () {
+      return this.conn.activeMountPoint || (this.conn.mountPoint === 'auto' ? this.conn.preferredMountPoint : this.conn.mountPoint)
     },
 
     mountPointLabel () {
       if (this.isConnected && this.conn.mountPoint === 'auto') {
-        return `Auto (${this.conn.preferredMountPoint})`
+        return `Auto (${this.conn.activeMountPoint || this.conn.preferredMountPoint})`
+      } else if (this.isConnected && this.conn.activeMountPoint && this.conn.activeMountPoint !== this.conn.mountPoint) {
+        return `${this.conn.activeMountPoint} (instead of ${this.conn.mountPoint})`
       } else if (this.conn.mountPoint === 'auto') {
         return 'Auto'
       } else {
@@ -181,6 +200,20 @@ export default {
       margin-top: 5px;
     }
 
+    .status-message {
+      color: fade(contrast(@main-color), 40%);
+      font-size: 9pt;
+      margin-top: 3px;
+      max-width: 400px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+
+      &.warning {
+        color: #e0a000;
+      }
+    }
+
     .local-path {
       display: inline-block;
       background: fade(contrast(@main-color), 20%);
@@ -239,6 +272,15 @@ export default {
 
         &:active {
           background: darken(@success-color, 10%);
+        }
+      }
+
+      &.warning {
+        background: #e0a000;
+        fill: #21252b;
+
+        &:hover {
+          background: lighten(#e0a000, 10%);
         }
       }
 

@@ -14,6 +14,7 @@ export default {
 
   mounted () {
     this.$store.dispatch('APPLY_MIGRATIONS')
+    this.$store.dispatch('APPLY_SETTINGS_MIGRATIONS')
 
     ipcRenderer.on('terminate-child-processes', () => {
       ProcessManager.terminateAll().then(() => {

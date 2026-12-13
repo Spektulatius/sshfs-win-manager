@@ -64,8 +64,7 @@
 </template>
 
 <script>
-import fs from 'fs'
-import { remote, clipboard } from 'electron'
+import { remote, clipboard, ipcRenderer } from 'electron'
 
 import { v4 as uuid } from 'uuid'
 
@@ -78,6 +77,24 @@ import Icon from '@/components/Icon'
 import ConnectionItem from './ConnectionItem'
 
 const windowManager = remote.require('electron-window-manager')
+
+// Delays (in seconds) between automatic connection attempts. The last value repeats forever.
+const RETRY_DELAYS = [5, 10, 20, 30, 60]
+
+// Delay before retrying when the network came back or the system resumed from sleep
+const NETWORK_CHANGE_RETRY_DELAY = 3000
+
+// Mount health check: periodically list the drive's root directory to detect a hung mount
+const HEALTH_CHECK_INTERVAL = 20000
+const HEALTH_CHECK_TIMEOUT = 15000
+// Failed checks in a row before the mount is considered dead while the server is unreachable...
+const HEALTH_CHECK_MAX_FAILURES = 3
+// ...and while the server still answers (the mount might only be busy, e.g. with a large upload)
+const HEALTH_CHECK_MAX_FAILURES_HOST_REACHABLE = 9
+
+// A connection only counts as recovered (backoff reset, "connected again" message) after it
+// stayed up this long, so a flapping connection does not reconnect every few seconds
+const STABLE_CONNECTION_TIME = 60000
 
 export default {
   name: 'main-window',
@@ -100,26 +117,98 @@ export default {
       this.listMode = this.listMode === 'edit' ? 'none' : 'edit'
     },
 
-    connect (conn) {
-      conn.status = 'connecting'
+    getConn (connUuid) {
+      return this.connections.find(a => a.uuid === connUuid)
+    },
 
-      const connect = c => {
-        ProcessManager.create(c).then(pid => {
-          conn.pid = pid
-          conn.status = 'connected'
-
-          this.updateConnectionList()
-        }).catch(error => {
-          conn.status = 'disconnected'
-
-          this.updateConnectionList()
-
-          this.notify(`Can't connect to '${conn.name}': ${error}`, 'error-icon')
-        })
+    // Runtime (non persisted) state per connection: whether it should be connected,
+    // pending retry, health check, etc.
+    getKeeper (connUuid) {
+      if (!this.keepers[connUuid]) {
+        this.keepers[connUuid] = {
+          wanted: false,
+          autoRetry: false,
+          busy: false,
+          attempt: 0,
+          retryTimer: null,
+          healthTimer: null,
+          healthFailures: 0,
+          probing: false,
+          password: null,
+          passwordListener: null,
+          lastFallbackMountPoint: null,
+          stableTimer: null,
+          outageNotified: false
+        }
       }
 
+      return this.keepers[connUuid]
+    },
+
+    setStatus (conn, status, message = '') {
+      conn.status = status
+
+      this.$set(conn, 'statusMessage', message)
+
+      this.persist(conn)
+    },
+
+    setActiveMountPoint (conn, mountPoint) {
+      this.$set(conn, 'activeMountPoint', mountPoint)
+    },
+
+    // Syncs the runtime fields of changed connections to the store (once per tick) and
+    // refreshes the tray status. Only these fields are sent (not the whole list), so changes
+    // made meanwhile in other windows (edit, delete) cannot be overwritten by a stale copy.
+    persist (conn = null) {
+      if (conn) {
+        this.dirtyUuids.add(conn.uuid)
+      }
+
+      if (this.persistQueued) {
+        return
+      }
+
+      this.persistQueued = true
+
+      Promise.resolve().then(() => {
+        this.persistQueued = false
+
+        this.dirtyUuids.forEach(connUuid => {
+          const c = this.getConn(connUuid)
+
+          if (c) {
+            this.$store.dispatch('UPDATE_CONNECTION_STATUS', {
+              uuid: c.uuid,
+              status: c.status,
+              statusMessage: c.statusMessage || '',
+              pid: c.pid,
+              activeMountPoint: c.activeMountPoint || null,
+              preferredMountPoint: c.preferredMountPoint || null
+            })
+          }
+        })
+
+        this.dirtyUuids.clear()
+
+        this.updateTrayStatus()
+      })
+    },
+
+    connect (conn, auto = false) {
+      const keeper = this.getKeeper(conn.uuid)
+
+      keeper.wanted = true
+      keeper.autoRetry = auto === true || !!conn.advanced.reconnect
+      keeper.attempt = 0
+      keeper.outageNotified = false
+      keeper.lastFallbackMountPoint = null
+
+      this.clearRetry(keeper)
+
       if (conn.authType === 'password-ask') {
-        const window = windowManager.createNew('password-prompt-window', '', `/index.html#password-prompt/${conn.uuid}`, null, {
+        // one prompt window per connection (window names must be unique)
+        const prompt = windowManager.createNew(`password-prompt-window-${conn.uuid}`, '', `/index.html#password-prompt/${conn.uuid}`, null, {
           height: 190,
           width: 350,
           useContentSize: true,
@@ -129,35 +218,418 @@ export default {
           resizable: false,
           modal: true,
           parent: windowManager.get('main-window').object
-        }).create()
+        })
+
+        if (!prompt) {
+          // a prompt for this connection is already open (and was focused); its listener stays
+          return
+        }
+
+        this.setStatus(conn, 'connecting')
+
+        const window = prompt.create()
 
         window.object.once('ready-to-show', () => {
           window.object.show()
         })
 
-        windowManager.bridge.once('main-window-message', data => {
+        this.removePasswordListener(keeper)
+
+        // the prompt windows of all connections answer on the same channel: only handle ours
+        keeper.passwordListener = data => {
+          if (!data || !data.conn || data.conn.uuid !== conn.uuid) {
+            return
+          }
+
+          this.removePasswordListener(keeper)
+
+          const c = this.getConn(conn.uuid)
+
           switch (data.message) {
             case 'connection-password':
-              connect(data.conn)
+              keeper.password = data.conn.password
+
+              if (c) {
+                this.setStatus(c, 'disconnected')
+              }
+
+              this.attemptConnect(conn.uuid)
               break
 
             case 'connection-password-cancel':
-              conn.status = 'disconnected'
+              keeper.wanted = false
+
+              if (c) {
+                this.setStatus(c, 'disconnected')
+              }
               break
           }
-        })
+        }
+
+        windowManager.bridge.on('main-window-message', keeper.passwordListener)
       } else {
-        connect(conn)
+        this.attemptConnect(conn.uuid)
       }
     },
 
+    removePasswordListener (keeper) {
+      if (keeper.passwordListener) {
+        windowManager.bridge.removeListener('main-window-message', keeper.passwordListener)
+
+        keeper.passwordListener = null
+      }
+    },
+
+    attemptConnect (connUuid) {
+      const keeper = this.getKeeper(connUuid)
+      const conn = this.getConn(connUuid)
+
+      this.clearRetry(keeper)
+
+      if (!conn || !keeper.wanted || keeper.busy || conn.status === 'connected' || ProcessManager.shuttingDown) {
+        return
+      }
+
+      keeper.busy = true
+
+      this.setStatus(conn, 'connecting', keeper.attempt > 0 ? `Reconnecting (attempt ${keeper.attempt + 1})...` : '')
+
+      const connData = conn.authType === 'password-ask'
+        ? { ...conn, password: keeper.password || '' }
+        : conn
+
+      ProcessManager.create(connData).then(({ pid, mountPoint }) => {
+        keeper.busy = false
+
+        const c = this.getConn(connUuid)
+
+        if (!c || !keeper.wanted) {
+          // connection was cancelled or deleted in the meantime
+          ProcessManager.terminate(pid)
+
+          if (c) {
+            this.setStatus(c, 'disconnected')
+          }
+          return
+        }
+
+        c.pid = pid
+
+        this.pidOwners[pid] = connUuid
+
+        this.setActiveMountPoint(c, mountPoint)
+
+        if (c.mountPoint === 'auto') {
+          c.preferredMountPoint = mountPoint
+        }
+
+        this.setStatus(c, 'connected')
+
+        keeper.autoRetry = !!c.advanced.reconnect
+
+        const fellBack = c.mountPoint !== 'auto' && c.mountPoint.toUpperCase() !== mountPoint.toUpperCase()
+
+        // report a fallback letter once, not again on every automatic reconnect
+        if (fellBack && keeper.lastFallbackMountPoint !== mountPoint.toUpperCase()) {
+          this.notify(`'${c.name}': drive letter ${c.mountPoint} is in use, mounted as ${mountPoint} instead`, 'error-icon')
+        }
+
+        keeper.lastFallbackMountPoint = fellBack ? mountPoint.toUpperCase() : null
+
+        // reset backoff and report recovery only once the connection proved to be stable
+        this.clearStableTimer(keeper)
+
+        keeper.stableTimer = setTimeout(() => {
+          keeper.stableTimer = null
+
+          const c2 = this.getConn(connUuid)
+
+          if (c2 && c2.status === 'connected' && c2.pid === pid) {
+            keeper.attempt = 0
+
+            if (keeper.outageNotified) {
+              keeper.outageNotified = false
+
+              this.notify(`'${c2.name}' is connected again (${mountPoint})`)
+            }
+          }
+        }, STABLE_CONNECTION_TIME)
+
+        this.startHealthCheck(connUuid)
+      }).catch(error => {
+        keeper.busy = false
+
+        const c = this.getConn(connUuid)
+
+        if (!c) {
+          return
+        }
+
+        const message = error && error.message ? error.message : String(error)
+
+        c.pid = null
+
+        this.setActiveMountPoint(c, null)
+
+        if (keeper.wanted && keeper.autoRetry && !(error && error.fatal) && !ProcessManager.shuttingDown) {
+          if (!keeper.outageNotified) {
+            keeper.outageNotified = true
+
+            this.notify(`Can't connect to '${c.name}': ${message}\nRetrying automatically in the background.`, 'error-icon')
+          }
+
+          this.scheduleRetry(connUuid, message)
+        } else {
+          keeper.wanted = false
+          keeper.outageNotified = false
+
+          this.setStatus(c, 'disconnected')
+
+          if (!ProcessManager.shuttingDown) {
+            this.notify(`Can't connect to '${c.name}': ${message}`, 'error-icon')
+          }
+        }
+      })
+    },
+
+    scheduleRetry (connUuid, reason = '') {
+      const keeper = this.getKeeper(connUuid)
+      const conn = this.getConn(connUuid)
+
+      this.clearRetry(keeper)
+
+      if (!conn || !keeper.wanted || ProcessManager.shuttingDown) {
+        return
+      }
+
+      const delay = RETRY_DELAYS[Math.min(keeper.attempt, RETRY_DELAYS.length - 1)]
+
+      keeper.attempt++
+
+      if (reason.length > 80) {
+        reason = reason.substr(0, 77) + '...'
+      }
+
+      console.log(`{${connUuid}}`, `retrying in ${delay}s`, reason ? `(${reason})` : '')
+
+      this.setStatus(conn, 'waiting', `Not connected, retrying in ${delay}s` + (reason ? ` - ${reason}` : ''))
+
+      keeper.retryTimer = setTimeout(() => {
+        keeper.retryTimer = null
+
+        this.attemptConnect(connUuid)
+      }, delay * 1000)
+    },
+
+    clearStableTimer (keeper) {
+      if (keeper.stableTimer) {
+        clearTimeout(keeper.stableTimer)
+
+        keeper.stableTimer = null
+      }
+    },
+
+    clearRetry (keeper) {
+      if (keeper.retryTimer) {
+        clearTimeout(keeper.retryTimer)
+
+        keeper.retryTimer = null
+      }
+    },
+
+    // Retry connections waiting for their next attempt right away (network came back, resume)
+    retryWaitingConnections (reason) {
+      Object.keys(this.keepers).forEach(connUuid => {
+        const keeper = this.keepers[connUuid]
+        const conn = this.getConn(connUuid)
+
+        if (conn && keeper.wanted && !keeper.busy && conn.status === 'waiting') {
+          console.log(`{${connUuid}}`, `${reason}: retrying now`)
+
+          this.attemptConnect(connUuid)
+        }
+      })
+    },
+
+    checkConnectedNow () {
+      Object.keys(this.keepers).forEach(connUuid => {
+        const conn = this.getConn(connUuid)
+
+        if (conn && conn.status === 'connected') {
+          this.runHealthCheck(connUuid)
+        }
+      })
+    },
+
+    startHealthCheck (connUuid) {
+      const keeper = this.getKeeper(connUuid)
+
+      this.stopHealthCheck(keeper)
+
+      keeper.healthTimer = setInterval(() => {
+        this.runHealthCheck(connUuid)
+      }, HEALTH_CHECK_INTERVAL)
+    },
+
+    stopHealthCheck (keeper) {
+      if (keeper.healthTimer) {
+        clearInterval(keeper.healthTimer)
+
+        keeper.healthTimer = null
+      }
+
+      keeper.healthFailures = 0
+    },
+
+    runHealthCheck (connUuid) {
+      const keeper = this.getKeeper(connUuid)
+      const conn = this.getConn(connUuid)
+
+      if (this.appSettings.healthCheck === false) {
+        return
+      }
+
+      if (!conn || keeper.probing || conn.status !== 'connected' || !conn.activeMountPoint || !conn.pid) {
+        return
+      }
+
+      keeper.probing = true
+
+      const pid = conn.pid
+      const mountPoint = conn.activeMountPoint
+      const host = conn.host
+      const port = conn.port
+
+      ProcessManager.probeMount(mountPoint, HEALTH_CHECK_TIMEOUT).then(result => {
+        if (result !== 'failed') {
+          return { result, reachable: true }
+        }
+
+        return ProcessManager.isHostReachable(host, port).then(reachable => ({ result, reachable }))
+      }).then(({ result, reachable }) => {
+        keeper.probing = false
+
+        const c = this.getConn(connUuid)
+
+        if (!c || c.pid !== pid || c.status !== 'connected') {
+          return
+        }
+
+        if (result === 'unknown') {
+          // the probe could not run at all (e.g. PowerShell blocked): never judge the mount by it
+          console.log(`{${connUuid}}`, 'health check could not be performed')
+          return
+        }
+
+        if (result === 'ok') {
+          if (keeper.healthFailures > 0) {
+            console.log(`{${connUuid}}`, `drive ${mountPoint} is responding again`)
+          }
+
+          keeper.healthFailures = 0
+          return
+        }
+
+        keeper.healthFailures++
+
+        console.log(`{${connUuid}}`, `drive ${mountPoint} is not responding (${keeper.healthFailures}x, server ${reachable ? 'reachable' : 'unreachable'})`)
+
+        const limit = reachable ? HEALTH_CHECK_MAX_FAILURES_HOST_REACHABLE : HEALTH_CHECK_MAX_FAILURES
+
+        if (keeper.healthFailures >= limit) {
+          this.remountUnresponsive(connUuid, pid, mountPoint)
+        }
+      }).catch(error => {
+        keeper.probing = false
+
+        console.log(`{${connUuid}}`, 'health check failed:', error && error.message)
+      })
+    },
+
+    // Kills a hung mount so the drive disappears (Explorer then reports errors instead of
+    // hanging or silently failing) and, if enabled, reconnects it.
+    remountUnresponsive (connUuid, pid, mountPoint) {
+      const keeper = this.getKeeper(connUuid)
+      const conn = this.getConn(connUuid)
+
+      if (!conn) {
+        return
+      }
+
+      this.stopHealthCheck(keeper)
+      this.clearStableTimer(keeper)
+
+      const reconnect = keeper.wanted && !!conn.advanced.reconnect && !ProcessManager.shuttingDown
+
+      if (!keeper.outageNotified || !reconnect) {
+        this.notify(`'${conn.name}' (${mountPoint}) is not responding. The drive was disconnected` +
+          (reconnect ? ' and will be reconnected automatically.' : '.'), 'error-icon')
+      }
+
+      keeper.outageNotified = reconnect
+
+      if (!reconnect) {
+        keeper.wanted = false
+      }
+
+      this.setStatus(conn, 'disconnecting', 'Drive not responding')
+
+      ProcessManager.terminate(pid).then(() => {
+        delete this.pidOwners[pid]
+
+        const c = this.getConn(connUuid)
+
+        if (!c) {
+          return
+        }
+
+        c.pid = null
+
+        this.setActiveMountPoint(c, null)
+
+        if (keeper.wanted) {
+          keeper.autoRetry = true
+
+          this.scheduleRetry(connUuid, 'drive was not responding')
+        } else {
+          this.setStatus(c, 'disconnected')
+        }
+      })
+    },
+
     disconnect (conn) {
-      conn.status = 'disconnecting'
+      const keeper = this.getKeeper(conn.uuid)
 
-      ProcessManager.terminate(conn.pid).then(() => {
-        conn.status = 'disconnected'
+      keeper.wanted = false
+      keeper.outageNotified = false
+      keeper.password = null
 
-        this.updateConnectionList()
+      this.clearRetry(keeper)
+      this.clearStableTimer(keeper)
+      this.stopHealthCheck(keeper)
+      this.removePasswordListener(keeper)
+
+      if (conn.status !== 'connected' || !conn.pid) {
+        // only waiting for the next retry: cancel it
+        this.setStatus(conn, 'disconnected')
+        return
+      }
+
+      const pid = conn.pid
+
+      this.setStatus(conn, 'disconnecting')
+
+      ProcessManager.terminate(pid).then(() => {
+        delete this.pidOwners[pid]
+
+        const c = this.getConn(conn.uuid)
+
+        if (c) {
+          c.pid = null
+
+          this.setActiveMountPoint(c, null)
+          this.setStatus(c, 'disconnected')
+        }
       })
     },
 
@@ -208,23 +680,42 @@ export default {
 
       connCopy.uuid = uuid()
       connCopy.name += ` (copy-${randName})`
+      connCopy.status = 'disconnected'
+      connCopy.statusMessage = ''
+      connCopy.pid = null
+      connCopy.activeMountPoint = null
 
       this.$store.dispatch('ADD_CONNECTION', connCopy)
     },
 
     deleteConnection (conn) {
+      const keeper = this.keepers[conn.uuid]
+
+      if (keeper) {
+        keeper.wanted = false
+
+        this.clearRetry(keeper)
+        this.clearStableTimer(keeper)
+        this.stopHealthCheck(keeper)
+        this.removePasswordListener(keeper)
+
+        delete this.keepers[conn.uuid]
+      }
+
       this.$store.dispatch('DELETE_CONNECTION', conn)
 
       setTimeout(() => {
         if (this.connections.length === 0) {
           this.listMode = 'none'
         }
+
+        this.updateTrayStatus()
       }, 200)
     },
 
     settings () {
       const window = windowManager.createNew('settings-window', '', '/index.html#settings', null, {
-        height: 365,
+        height: 400,
         width: 500,
         useContentSize: true,
         frame: false,
@@ -297,6 +788,42 @@ export default {
 
     updateConnectionList () {
       this.$store.dispatch('REFRESH_CONNECTIONS', this.connections)
+    },
+
+    // Shows the state of all connections that should be connected in the tray icon/tooltip
+    updateTrayStatus () {
+      const relevant = this.connections.filter(c => {
+        const keeper = this.keepers[c.uuid]
+
+        return (keeper && keeper.wanted) || c.status !== 'disconnected'
+      })
+
+      let problem = false
+
+      const lines = relevant.map(c => {
+        const keeper = this.keepers[c.uuid]
+        const wanted = keeper && keeper.wanted
+        const label = c.activeMountPoint || (c.mountPoint === 'auto' ? c.preferredMountPoint : c.mountPoint) || ''
+
+        if (wanted && (c.status === 'waiting' || c.status === 'disconnected' || (keeper.outageNotified && c.status !== 'connected'))) {
+          problem = true
+        }
+
+        const statusLabel = {
+          connected: 'connected',
+          connecting: 'connecting...',
+          disconnecting: 'disconnecting...',
+          waiting: 'NOT CONNECTED (retrying)',
+          disconnected: 'not connected'
+        }[c.status] || c.status
+
+        return `${label} ${c.name}: ${statusLabel}`
+      })
+
+      ipcRenderer.send('connection-status', {
+        problem,
+        tooltip: ['SSHFS-Win Manager', ...lines].join('\n')
+      })
     }
   },
 
@@ -334,6 +861,14 @@ export default {
     }
   },
 
+  created () {
+    // runtime state, intentionally not reactive (holds timers)
+    this.keepers = {}
+    this.pidOwners = {}
+    this.dirtyUuids = new Set()
+    this.persistQueued = false
+  },
+
   mounted () {
     const originalConsoleLog = console.log.bind(console)
 
@@ -357,50 +892,88 @@ export default {
       conn.status = 'disconnected'
       conn.pid = null
 
-      if (conn.advanced.connectOnStartup) {
-        this.connect(conn)
-      }
-    })
+      this.$set(conn, 'statusMessage', '')
+      this.setActiveMountPoint(conn, null)
 
-    ProcessManager.on('terminated', pid => {
-      let conn = this.getConnectionByPid(pid)
-
-      if (conn) {
-        conn.pid = null
-        conn.status = 'disconnected'
-      }
+      this.persist(conn)
     })
 
     ProcessManager.on('not-found', pid => {
-      let conn = this.getConnectionByPid(pid)
+      const connUuid = this.pidOwners[pid]
 
-      if (conn) {
-        conn.pid = null
-        conn.status = 'disconnected'
+      delete this.pidOwners[pid]
+
+      const conn = connUuid ? this.getConn(connUuid) : this.getConnectionByPid(pid)
+
+      if (!conn) {
+        return
+      }
+
+      const keeper = this.getKeeper(conn.uuid)
+
+      this.stopHealthCheck(keeper)
+      this.clearStableTimer(keeper)
+
+      conn.pid = null
+
+      this.setActiveMountPoint(conn, null)
+
+      if (keeper.wanted && conn.advanced.reconnect && !ProcessManager.shuttingDown) {
+        keeper.autoRetry = true
+
+        if (!keeper.outageNotified) {
+          keeper.outageNotified = true
+
+          this.notify(`'${conn.name}' lost its connection. Reconnecting automatically...`, 'error-icon')
+        }
+
+        this.scheduleRetry(conn.uuid, 'connection lost')
+      } else {
+        keeper.wanted = false
+
+        this.setStatus(conn, 'disconnected')
 
         this.notify(`'${conn.name}' was disconnected due to a connection error.\nCheck your internet connection`, 'error-icon')
       }
     })
 
-    ProcessManager.on('timeout', conn => {
-      if (fs.existsSync(conn.mountPoint)) {
-        ProcessManager.getLastSpawnedProcess().then(process => {
-          let foundConnection = this.connections.find(i => i.pid === process.pid)
+    ProcessManager.on('shutdown', () => {
+      Object.keys(this.keepers).forEach(connUuid => {
+        const keeper = this.keepers[connUuid]
 
-          if (!foundConnection) {
-            conn.pid = process.pid
-            conn.status = 'connected'
+        keeper.wanted = false
 
-            ProcessManager.watch(process.pid)
+        this.clearRetry(keeper)
+        this.clearStableTimer(keeper)
+        this.stopHealthCheck(keeper)
+      })
+    })
 
-            this.notify(`'${conn.name}' tracked using alternative method`)
-          }
-        })
-      } else {
-        conn.pid = null
-        conn.status = 'disconnected'
+    // The network came back (e.g. computer started without internet): retry right away
+    window.addEventListener('online', () => {
+      setTimeout(() => {
+        this.retryWaitingConnections('network available')
+      }, NETWORK_CHANGE_RETRY_DELAY)
+    })
 
-        this.notify(`Process Timeout: Couldn't connect to '${conn.name}'`, 'error-icon')
+    // After sleep/hibernate connections are often dead: retry and check mounts right away
+    ipcRenderer.on('system-resumed', () => {
+      setTimeout(() => {
+        this.retryWaitingConnections('system resumed')
+        this.checkConnectedNow()
+      }, NETWORK_CHANGE_RETRY_DELAY)
+    })
+
+    // start last, after all handlers are registered; one failing connection must not keep
+    // the others from starting
+    this.connections.forEach(conn => {
+      if (conn.advanced.connectOnStartup) {
+        try {
+          // auto = true: keep retrying until the first connection succeeds (e.g. no network at boot)
+          this.connect(conn, true)
+        } catch (error) {
+          console.log(`{${conn.uuid}}`, 'could not start connection:', error && error.message)
+        }
       }
     })
   }

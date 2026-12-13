@@ -66,11 +66,14 @@
               <option v-for="drive in drives" :value="drive + ':'" :key="drive">{{drive}}:</option>
             </select>
           </div>
+          <div v-show="conn.mountPoint !== 'auto'" class="form-item">
+            <SwitchLabel label="Use another free drive letter if this one is in use" v-model="conn.advanced.fallbackMountPoint"/>
+          </div>
         </Tab>
         <Tab label="ADVANCED" class="advanced-tab">
           <div class="form-item">
-            <SwitchLabel label="Connect on Startup" v-model="conn.advanced.connectOnStartup"/>
-            <SwitchLabel label="Try to Reconnect on Connection Loss" v-model="conn.advanced.reconnect"/>
+            <SwitchLabel label="Connect on Startup (retries until connected)" v-model="conn.advanced.connectOnStartup"/>
+            <SwitchLabel label="Reconnect Automatically on Connection Loss" v-model="conn.advanced.reconnect"/>
           </div>
 
           <div class="form-item">
@@ -170,12 +173,15 @@ export default {
         key: '',
         mountPoint: 'auto',
         status: 'disconnected',
+        statusMessage: '',
+        activeMountPoint: null,
         pid: 0,
         advanced: {
           customCmdlOptionsEnabled: false,
           customCmdlOptions: [],
           connectOnStartup: false,
-          reconnect: false
+          reconnect: false,
+          fallbackMountPoint: false
         }
       }
     }

@@ -15,6 +15,7 @@
         <SwitchLabel label="Startup with Windows" v-model="data.startupWithOS"/>
         <SwitchLabel label="Display system tray message on close" v-model="data.displayTrayMessageOnClose"/>
         <SwitchLabel label="Show debug panel" v-model="data.showDebugPanel"/>
+        <SwitchLabel label="Remount drives that stop responding" v-model="data.healthCheck"/>
       </div>
 
       <div class="footer">
