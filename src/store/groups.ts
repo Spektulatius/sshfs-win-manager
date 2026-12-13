@@ -78,14 +78,14 @@ export const useGroupStore = defineStore(
       const group = groups.value.find((group) => group.id === groupId)!
       const index = group.connections.findIndex((id) => id === connectionId)
 
-      group.connections.splice(index, 1)
+      if (index !== -1) group.connections.splice(index, 1)
     }
 
     function removeConnectionFromAll(connectionId: string): void {
       groups.value.forEach((group) => {
         const index = group.connections.findIndex((id) => id === connectionId)
 
-        group.connections.splice(index, 1)
+        if (index !== -1) group.connections.splice(index, 1)
       })
     }
 

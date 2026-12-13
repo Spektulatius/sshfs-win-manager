@@ -1,18 +1,24 @@
 import { app, Menu, nativeImage, Tray } from 'electron'
-import { join } from 'node:path'
 
-let tray: Tray
+import { assetPath } from './assets'
+
+let tray: Tray | null = null
+let problem = false
 
 export interface TrayActions {
-  createWindow: () => void
+  showWindow: () => void
 }
 
-export function initTray(actions: TrayActions) {
-  const trayIcon = nativeImage.createFromPath(join(__dirname, '../images/TrayTemplate@2x.png'))
+const trayIcon = (): Electron.NativeImage => nativeImage.createFromPath(assetPath('tray-icon.ico'))
+
+const problemIcon = (): Electron.NativeImage =>
+  nativeImage.createFromPath(assetPath('error-icon.png')).resize({ width: 16, height: 16 })
+
+export function initTray(actions: TrayActions): void {
   const trayContextMenu = Menu.buildFromTemplate([
     {
       label: 'Open',
-      click: actions.createWindow
+      click: actions.showWindow
     },
     {
       label: 'Quit',
@@ -22,7 +28,27 @@ export function initTray(actions: TrayActions) {
     }
   ])
 
-  tray = new Tray(trayIcon, '30a53ceb-4e9d-437d-b5fe-22b1f21f24c1')
+  tray = new Tray(trayIcon())
   tray.setToolTip('SSHFS-Win Manager')
   tray.setContextMenu(trayContextMenu)
+  tray.on('click', actions.showWindow)
+}
+
+/**
+ * Shows the connection state: the tooltip lists the connections, the icon turns into a warning
+ * sign while a connection that should be mounted is not available.
+ */
+export function updateTrayStatus(isProblem: boolean, tooltip: string): void {
+  if (!tray) return
+
+  // Windows limits tray tooltips to 127 characters
+  tray.setToolTip(tooltip.length > 127 ? tooltip.substring(0, 124) + '...' : tooltip)
+
+  if (isProblem !== problem) {
+    problem = isProblem
+
+    const icon = problem ? problemIcon() : trayIcon()
+
+    tray.setImage(icon.isEmpty() ? trayIcon() : icon)
+  }
 }

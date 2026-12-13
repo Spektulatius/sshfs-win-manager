@@ -1,64 +1,105 @@
 <script lang="ts" setup>
-import { Connection } from '../store/connections'
+import { computed } from 'vue'
 
+import { Connection, ConnectionState } from '../shared/connection'
 import { useMainStore } from '../store/main'
 
 const mainStore = useMainStore()
 
-defineProps<{
+const props = defineProps<{
   connection: Connection
+  state: ConnectionState
 }>()
 
 defineEmits<{
-  connect: (connection: Connection) => void
-  disconnect: (connection: Connection) => void
-  edit: (connection: Connection) => void
-  delete: (connection: Connection) => void
-  clone: (connection: Connection) => void
+  connect: [connection: Connection]
+  disconnect: [connection: Connection]
+  open: [connection: Connection]
+  edit: [connection: Connection]
+  delete: [connection: Connection]
+  clone: [connection: Connection]
 }>()
+
+const status = computed(() => props.state.status)
+
+const mountPointLabel = computed(() => {
+  const active = props.state.activeMountPoint
+
+  if (props.connection.automaticMountPoint) {
+    return active ? `Auto (${active})` : 'Auto'
+  }
+
+  if (
+    active &&
+    active.toUpperCase() !== props.connection.mountPoint.substring(0, 2).toUpperCase()
+  ) {
+    return `${active} (instead of ${props.connection.mountPoint})`
+  }
+
+  return props.connection.mountPoint
+})
 </script>
 
 <template>
-  <div class="connection-item" :class="connection.status">
+  <div class="connection-item" :class="status">
     <div v-if="mainStore.dragMode" class="handle">
       <v-icon name="la-equals-solid" />
     </div>
     <div>
       <div class="title">{{ connection.name }}</div>
       <div class="info">
-        <span>{{ connection.automaticMountPoint ? 'Auto' : connection.mountPoint }}</span>
+        <span>{{ mountPointLabel }}</span>
         <span>{{ connection.host }}</span>
         <span>{{ connection.remotePath }}</span>
       </div>
+      <div v-if="state.statusMessage" class="status-message" :title="state.statusMessage">
+        {{ state.statusMessage }}
+      </div>
     </div>
     <div class="controls">
-      <div v-if="connection.status === 'connecting'" class="loading"></div>
+      <div v-if="status === 'connecting' || status === 'disconnecting'" class="loading"></div>
 
-      <div v-if="connection.status === 'connected'" class="connected">
+      <div
+        v-if="status === 'waiting'"
+        class="waiting"
+        title="Not connected, retrying automatically"
+      >
+        !
+      </div>
+
+      <div v-if="status === 'connected'" class="connected">
         <v-icon name="co-check-alt" />
       </div>
 
       <template v-if="!mainStore.dragMode">
         <button
-          v-if="connection.status === 'disconnected'"
+          v-if="status === 'connected'"
+          class="btn btn-icon btn-space-left"
+          title="Open drive"
+          @click="$emit('open', connection)"
+        >
+          <v-icon name="co-folder-open" />
+        </button>
+
+        <button
+          v-if="status === 'disconnected'"
           class="btn btn-icon btn-success btn-space-left"
+          title="Connect"
           @click="$emit('connect', connection)"
         >
           <v-icon name="co-check-alt" />
         </button>
 
         <button
-          v-if="connection.status !== 'disconnected'"
+          v-if="status !== 'disconnected' && status !== 'disconnecting'"
           class="btn btn-icon btn-danger btn-space-left"
+          :title="status === 'waiting' ? 'Stop reconnecting' : 'Disconnect'"
           @click="$emit('disconnect', connection)"
         >
           <v-icon name="co-x" />
         </button>
 
-        <button
-          v-if="connection.status === 'disconnected'"
-          class="btn btn-icon btn-space-left options"
-        >
+        <button v-if="status === 'disconnected'" class="btn btn-icon btn-space-left options">
           <v-icon name="bi-three-dots-vertical" />
         </button>
       </template>
@@ -191,6 +232,33 @@ defineEmits<{
 
   &.connected {
     background-color: color-mix(in oklab, var(--theme-success-color) 20%, transparent);
+  }
+
+  &.waiting {
+    background-color: color-mix(in oklab, var(--theme-warning-color) 20%, transparent);
+  }
+
+  .status-message {
+    font-size: 9pt;
+    opacity: 0.7;
+    margin-top: 8px;
+    max-width: 420px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .controls .waiting {
+    display: flex;
+    flex: 0 0 24px;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background-color: var(--theme-warning-color);
+    color: var(--theme-warning-contrast-color);
+    align-items: center;
+    justify-content: center;
+    font-weight: bold;
   }
 }
 

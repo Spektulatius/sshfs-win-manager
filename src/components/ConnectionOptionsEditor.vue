@@ -2,7 +2,7 @@
 import { v4 as uuid } from 'uuid'
 import { computed, nextTick, useTemplateRef } from 'vue'
 
-import { ConnectionOption } from '../store/connections'
+import { ConnectionOption } from '../shared/connection'
 
 const $editor = useTemplateRef<HTMLDivElement | null>('editor')
 

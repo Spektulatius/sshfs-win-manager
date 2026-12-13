@@ -1,5 +1,6 @@
 <script lang="ts" setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { v4 as uuid } from 'uuid'
 import { VueDraggableNext } from 'vue-draggable-next'
 
 import ConnectionItem from '../components/ConnectionItem.vue'
@@ -12,7 +13,10 @@ import { Connection } from '../shared/connection'
 import { useConnectionStore } from '../store/connections'
 import { Group, useGroupStore } from '../store/groups'
 import { useMainStore } from '../store/main'
+import { useRuntimeStore } from '../store/runtime'
 import { useSettingsStore } from '../store/settings'
+
+const DRIVE_LETTERS = 'DEFGHIJKLMNOPQRSTUVWXYZ'.split('').map((l) => l + ':')
 
 const appReady = ref(false)
 
@@ -20,6 +24,12 @@ const connectionStore = useConnectionStore()
 const groupStore = useGroupStore()
 const settingsStore = useSettingsStore()
 const mainStore = useMainStore()
+const runtimeStore = useRuntimeStore()
+
+const showPasswordPrompt = ref(false)
+const passwordPromptConnection = ref<Connection | null>(null)
+const passwordPromptValue = ref('')
+let passwordSubmitted = false
 
 const draggingConnection = ref<Connection | null>(null)
 const dropoverGroup = ref<Group | null>(null)
@@ -41,7 +51,9 @@ const showConnectionDeletionConfirmation = ref(false)
 const deleteConnectionId = ref('')
 
 const connections = computed<Connection[]>(() => {
-  return mainStore.getActiveGroup()?.connections.map((id) => connectionStore.get(id)) ?? []
+  return (mainStore.getActiveGroup()?.connections ?? [])
+    .map((id) => connectionStore.get(id))
+    .filter((connection): connection is Connection => connection !== undefined)
 })
 
 const defaultSshfsBinPath = computed<string>(() => {
@@ -55,16 +67,75 @@ const defaultPrivateKeyPath = computed<string>(() => {
 })
 
 function connect(connection: Connection): void {
-  connection.status = 'connecting'
+  if (connection.authMethod === 'request-password') {
+    openPasswordPrompt(connection)
+    return
+  }
 
-  setTimeout(() => {
-    connection.status = 'connected'
-  }, 3000)
+  void window.electronAPI.connect(connection.id)
 }
 
 function disconnect(connection: Connection): void {
-  connection.status = 'disconnected'
+  void window.electronAPI.disconnect(connection.id)
 }
+
+function openDrive(connection: Connection): void {
+  const mountPoint = runtimeStore.get(connection.id).activeMountPoint
+
+  if (mountPoint) {
+    void window.electronAPI.openPath(mountPoint)
+  }
+}
+
+function openPasswordPrompt(connection: Connection): void {
+  passwordPromptConnection.value = connection
+  passwordPromptValue.value = ''
+  passwordSubmitted = false
+  showPasswordPrompt.value = true
+}
+
+function submitPassword(): void {
+  const connection = passwordPromptConnection.value
+
+  if (!connection) return
+
+  passwordSubmitted = true
+  showPasswordPrompt.value = false
+
+  void window.electronAPI.connect(connection.id, passwordPromptValue.value)
+
+  passwordPromptValue.value = ''
+}
+
+// the dialog was closed without entering a password
+watch(showPasswordPrompt, (show) => {
+  const connection = passwordPromptConnection.value
+
+  if (show || !connection) return
+
+  if (!passwordSubmitted && runtimeStore.get(connection.id).passwordRequired) {
+    void window.electronAPI.cancelPasswordRequest(connection.id)
+  }
+
+  passwordPromptConnection.value = null
+})
+
+// a connection started automatically (e.g. at startup) needs its password
+watch(
+  () => runtimeStore.states,
+  (states) => {
+    if (showPasswordPrompt.value) return
+
+    const waiting = Object.values(states).find((state) => state.passwordRequired)
+
+    if (waiting) {
+      const connection = connectionStore.connections.find((c) => c.id === waiting.id)
+
+      if (connection) openPasswordPrompt(connection)
+    }
+  },
+  { deep: true }
+)
 
 function groupDrop(event: DragEvent): void {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -94,13 +165,29 @@ function openGroupEditor(group?: Group): void {
 
 function openConnectionEditor(connection?: Connection): void {
   if (connection) {
-    connectionEditorData.value = { ...connection }
+    // deep copy: Cancel must not change the stored options
+    connectionEditorData.value = {
+      ...connection,
+      options: (connection.options ?? []).map((o) => ({ ...o }))
+    }
     isEditing.value = true
   } else {
     connectionEditorData.value = {
+      name: '',
+      host: '',
       port: '22',
+      username: '',
+      password: '',
+      key: '',
+      keyPassphrase: '',
       authMethod: 'password',
       keyFile: defaultPrivateKeyPath.value,
+      remotePath: '/',
+      automaticMountPoint: true,
+      mountPoint: '',
+      connectOnStartup: false,
+      reconnect: true,
+      fallbackMountPoint: false,
       options: []
     }
     isEditing.value = false
@@ -188,7 +275,8 @@ function deleteConnection(): void {
 function cloneConnection(connection: Connection): void {
   const conn = connectionStore.add({
     ...connection,
-    name: `${connection.name} (Copy)`
+    name: `${connection.name} (Copy)`,
+    options: (connection.options ?? []).map((o) => ({ ...o, id: uuid() }))
   })
 
   if (mainStore.activeGroupId !== 'all') {
@@ -197,6 +285,8 @@ function cloneConnection(connection: Connection): void {
 }
 
 onMounted(() => {
+  runtimeStore.init()
+
   setTimeout(() => {
     appReady.value = true
   }, 2000)
@@ -273,10 +363,12 @@ onMounted(() => {
             v-for="connection in connections"
             :key="connection.id"
             :connection="connection"
+            :state="runtimeStore.get(connection.id)"
             :group-id="mainStore.activeGroupId"
             :draggable="mainStore.dragMode"
             @connect="connect"
             @disconnect="disconnect"
+            @open="openDrive"
             @edit="openConnectionEditor"
             @delete="openConnectionDeletionConfirmation"
             @clone="cloneConnection"
@@ -473,12 +565,25 @@ onMounted(() => {
     <div v-if="!connectionEditorData.automaticMountPoint" class="form-row">
       <div class="input-group">
         <label>
-          <span>Mount Point</span>
+          <span>Drive Letter</span>
+          <select v-model="connectionEditorData.mountPoint" class="form-input">
+            <option v-for="letter in DRIVE_LETTERS" :key="letter" :value="letter">
+              {{ letter }}
+            </option>
+          </select>
+        </label>
+      </div>
+    </div>
+
+    <div v-if="!connectionEditorData.automaticMountPoint" class="form-row">
+      <div class="input-group">
+        <label>
           <input
-            v-model="connectionEditorData.mountPoint"
+            type="checkbox"
+            v-model="connectionEditorData.fallbackMountPoint"
             class="form-input"
-            placeholder="Drive letter or mount path"
           />
+          <span>Use another free drive letter if this one is in use</span>
         </label>
       </div>
     </div>
@@ -493,7 +598,16 @@ onMounted(() => {
             type="checkbox"
             class="form-input"
           />
-          <span>Connect on Startup</span>
+          <span>Connect on Startup (retries until connected)</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="form-row">
+      <div class="input-group">
+        <label>
+          <input v-model="connectionEditorData.reconnect" type="checkbox" class="form-input" />
+          <span>Reconnect Automatically on Connection Loss</span>
         </label>
       </div>
     </div>
@@ -503,6 +617,19 @@ onMounted(() => {
     <div class="form-row">
       <div class="input-group">
         <ConnectionOptionsEditor v-model="connectionEditorData.options" />
+      </div>
+    </div>
+
+    <div class="form-row">
+      <div class="input-group">
+        <label>
+          <input
+            v-model="connectionEditorData.replaceDefaultOptions"
+            type="checkbox"
+            class="form-input"
+          />
+          <span>Use only these options (replace the default sshfs options)</span>
+        </label>
       </div>
     </div>
 
@@ -575,8 +702,42 @@ onMounted(() => {
       </div>
     </div>
 
+    <div class="form-row">
+      <div class="input-group">
+        <label>
+          <input type="checkbox" v-model="settingsStore.settings.healthCheck" class="form-input" />
+          <span>Remount drives that stop responding</span>
+        </label>
+      </div>
+    </div>
+
     <template #actions>
       <button @click="showSettings = false" class="btn btn-primary">Close</button>
+    </template>
+  </DialogModal>
+
+  <DialogModal
+    :title="`Password for '${passwordPromptConnection?.name ?? ''}'`"
+    v-model:show="showPasswordPrompt"
+  >
+    <div class="form-row" style="width: 350px">
+      <div class="input-group">
+        <label>
+          <span>Password</span>
+          <input
+            type="password"
+            v-model="passwordPromptValue"
+            class="form-input"
+            placeholder="Password"
+            @keyup.enter="submitPassword"
+          />
+        </label>
+      </div>
+    </div>
+
+    <template #actions>
+      <button class="btn" @click="showPasswordPrompt = false">Cancel</button>
+      <button class="btn btn-primary btn-space-left" @click="submitPassword">Connect</button>
     </template>
   </DialogModal>
 

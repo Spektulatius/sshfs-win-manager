@@ -1,44 +1,58 @@
-import { dialog, ipcMain, nativeTheme, safeStorage } from 'electron'
-import { existsSync } from 'node:fs'
-import { readFile, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { BrowserWindow, dialog, ipcMain, nativeTheme, shell } from 'electron'
 
-export function initIpcHandlers(): void {
-  ipcMain.handle('dialog', async (event, options) => {
-    return await dialog.showOpenDialog(options)
+import { ThemeSource } from '../../shared/settings'
+import { readData, readSafeData, writeData, writeSafeData } from './config-store'
+import { ConnectionManager } from './connection-manager'
+
+export function initIpcHandlers(manager: ConnectionManager): void {
+  ipcMain.handle('dialog', async (event, options: Electron.OpenDialogOptions) => {
+    const window = BrowserWindow.fromWebContents(event.sender)
+
+    return window
+      ? await dialog.showOpenDialog(window, options)
+      : await dialog.showOpenDialog(options)
   })
 
-  ipcMain.handle('storeData', async (event, name, data) => {
-    const filePath = join(__dirname, `${name}.json`)
-
-    await writeFile(filePath, data, 'utf-8')
+  ipcMain.handle('storeData', (event, name: string, data: string) => {
+    writeData(name, data)
   })
 
-  ipcMain.handle('loadData', async (event, name) => {
-    const filePath = join(__dirname, `${name}.json`)
-
-    if (!existsSync(filePath)) return ''
-
-    return await readFile(filePath, 'utf-8')
+  ipcMain.handle('loadData', (event, name: string) => {
+    return readData(name)
   })
 
-  ipcMain.handle('storeSafeData', (event, name, data) => {
-    const filePath = join(__dirname, `${name}.dat`)
-
-    void writeFile(filePath, safeStorage.encryptString(data).toString('binary'), 'binary')
+  ipcMain.handle('storeSafeData', (event, name: string, data: string) => {
+    writeSafeData(name, data)
   })
 
-  ipcMain.handle('loadSafeData', async (event, name) => {
-    const filePath = join(__dirname, `${name}.dat`)
-
-    if (!existsSync(filePath)) return ''
-
-    const buffer = Buffer.from(await readFile(filePath, 'binary'), 'binary')
-
-    return safeStorage.decryptString(buffer)
+  ipcMain.handle('loadSafeData', (event, name: string) => {
+    return readSafeData(name)
   })
 
-  ipcMain.handle('updateNativeTheme', (event, theme: typeof nativeTheme.themeSource) => {
+  ipcMain.handle('updateNativeTheme', (event, theme: ThemeSource) => {
     nativeTheme.themeSource = theme
+  })
+
+  ipcMain.handle('connect', (event, connectionId: string, password?: string) => {
+    manager.connect(connectionId, { password })
+  })
+
+  ipcMain.handle('cancelPasswordRequest', (event, connectionId: string) => {
+    manager.cancelPasswordRequest(connectionId)
+  })
+
+  ipcMain.handle('disconnect', async (event, connectionId: string) => {
+    await manager.disconnect(connectionId)
+  })
+
+  ipcMain.handle('getConnectionStates', () => {
+    return manager.getStates()
+  })
+
+  ipcMain.handle('openPath', async (event, path: string) => {
+    // only drive roots (the mounted drives) may be opened
+    if (!/^[A-Z]:\\?$/i.test(path)) return
+
+    await shell.openPath(path.substring(0, 2) + '\\')
   })
 }

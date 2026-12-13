@@ -18,8 +18,8 @@ export const useConnectionStore = defineStore(
       return connections.value
     }
 
-    function get(connectionId: string): Connection {
-      return connections.value.find((connection) => connection.id === connectionId)!
+    function get(connectionId: string): Connection | undefined {
+      return connections.value.find((connection) => connection.id === connectionId)
     }
 
     function add(connection: Omit<Connection, 'id'>): Connection {

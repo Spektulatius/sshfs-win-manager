@@ -11,7 +11,8 @@ export const useSettingsStore = defineStore(
       sshfsBin: getDefaultSshfsBinPath(),
       startupWithOS: false,
       processStatusCheckInterval: 5,
-      theme: 'system'
+      theme: 'system',
+      healthCheck: true
     })
 
     watch(

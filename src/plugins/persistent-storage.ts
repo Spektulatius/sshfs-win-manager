@@ -9,27 +9,27 @@ declare module 'pinia' {
 }
 
 export const persistentStorage = ({ store, options }: PiniaPluginContext) => {
-  if (options.usePersistentStorage === true) {
-    window.electronAPI.loadData(store.$id).then((data) => {
+  const safe = options.useSafePersistentStorage === true
+
+  if (!safe && options.usePersistentStorage !== true) return
+
+  const load = safe ? window.electronAPI.loadSafeData : window.electronAPI.loadData
+  const save = safe ? window.electronAPI.storeSafeData : window.electronAPI.storeData
+
+  load(store.$id)
+    .then((data) => {
       if (data !== '') {
         store.$patch(JSON.parse(data))
       }
-    })
 
-    store.$subscribe((mutation, state) => {
-      void window.electronAPI.storeData(store.$id, JSON.stringify(state, null, 2))
+      // save changes only once the stored data was loaded: otherwise the first change would
+      // overwrite the file with the defaults
+      store.$subscribe((mutation, state) => {
+        void save(store.$id, safe ? JSON.stringify(state) : JSON.stringify(state, null, 2))
+      })
     })
-  }
-
-  if (options.useSafePersistentStorage === true) {
-    window.electronAPI.loadSafeData(store.$id).then((data) => {
-      if (data !== '') {
-        store.$patch(JSON.parse(data))
-      }
+    .catch((error) => {
+      // keep the stored file untouched (it may only be unreadable right now)
+      console.error(`could not load '${store.$id}', changes will not be saved:`, error)
     })
-
-    store.$subscribe((mutation, state) => {
-      void window.electronAPI.storeSafeData(store.$id, JSON.stringify(state))
-    })
-  }
 }
