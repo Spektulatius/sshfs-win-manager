@@ -308,14 +308,17 @@ class ProcessHandlerWin {
   }
 
   /**
-   * Returns all running sshfs.exe processes as [{ pid, commandLine }].
+   * Returns all running sshfs.exe processes as [{ pid, parentAlive, commandLine }].
+   * parentAlive: whether the program that started it (e.g. a manager instance) still runs.
    */
   async getSshfsProcesses () {
     const script =
       '$ErrorActionPreference = \'Stop\'; ' +
       'Get-WmiObject Win32_Process -Filter "Name=\'sshfs.exe\'" | ' +
       'Sort-Object CreationDate | ' +
-      'ForEach-Object { [string]$_.ProcessId + [char]9 + $_.CommandLine }'
+      'ForEach-Object { ' +
+      '$alive = [int][bool](Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue); ' +
+      '[string]$_.ProcessId + [char]9 + $alive + [char]9 + $_.CommandLine }'
 
     const stdout = await this.runPowerShell(script)
 
@@ -323,9 +326,9 @@ class ProcessHandlerWin {
       .map(line => line.trim())
       .filter(line => line !== '')
       .map(line => {
-        const [pid, ...rest] = line.split('\t')
+        const [pid, alive, ...rest] = line.split('\t')
 
-        return { pid: parseInt(pid), commandLine: rest.join('\t') }
+        return { pid: parseInt(pid), parentAlive: alive !== '0', commandLine: rest.join('\t') }
       })
       .filter(p => !isNaN(p.pid))
   }
@@ -347,6 +350,11 @@ class ProcessHandlerWin {
 
     const stale = processes.filter(p => {
       if (excludePids.includes(p.pid)) {
+        return false
+      }
+
+      // still owned by a running program (e.g. another manager instance): not an orphan
+      if (p.parentAlive) {
         return false
       }
 
