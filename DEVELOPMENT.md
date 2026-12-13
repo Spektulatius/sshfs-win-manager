@@ -1,8 +1,8 @@
 # Development setup (Windows)
 
 The project uses an old toolchain (electron-vue boilerplate, Electron 3, webpack 4,
-babel 6, node-sass 5, npm lockfile v1). It only builds with **Node.js 14** (npm 6).
-Newer Node versions fail (node-sass bindings, webpack 4 / OpenSSL 3).
+babel 6, npm lockfile v1). It only builds with **Node.js 14** (npm 6).
+Newer Node versions fail (webpack 4 does not work with OpenSSL 3).
 
 ## Prerequisites
 
