@@ -116,7 +116,8 @@ export class ProcessManager extends EventEmitter {
           return
         }
 
-        void probeMount(mountPoint, 5000).then((result) => {
+        // generous timeout: PowerShell starts slowly at login
+        void probeMount(mountPoint, 15000).then((result) => {
           if (settled) return
 
           if (result === 'ok' && isRunning(child!.pid)) {
@@ -187,8 +188,12 @@ export class ProcessManager extends EventEmitter {
   private watch(pid: number): void {
     if (this.watchList.has(pid)) return
 
+    // the setting is free text: never poll more often than once per second
+    const seconds = Number(this.getSettings().processStatusCheckInterval)
     const interval =
-      (Number(this.getSettings().processStatusCheckInterval) || WATCH_INTERVAL_DEFAULT) * 1000
+      (Number.isFinite(seconds) && seconds >= 1
+        ? Math.min(seconds, 3600)
+        : WATCH_INTERVAL_DEFAULT) * 1000
 
     this.watchList.set(
       pid,

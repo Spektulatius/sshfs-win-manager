@@ -9,6 +9,7 @@ import {
   loadConnections,
   loadSettings,
   onDataChanged,
+  parseConnections,
   readData,
   writeData
 } from './config-store'
@@ -118,14 +119,35 @@ function notify(text: string, isError = false): void {
   }).show()
 }
 
-function applyLoginItemSettings(): void {
-  // only for the installed app (in development it would register the electron binary)
-  if (!app.isPackaged) return
+/** Name of the autostart entry (HKCU\...\Run). The same name as 1.x, so its entry is reused. */
+const LOGIN_ITEM_NAME = 'SSHFS-Win Manager'
 
-  app.setLoginItemSettings({
-    openAtLogin: settings.startupWithOS,
-    args: ['--systray']
-  })
+/** Autostart entries written by earlier versions under another name (Electron's default: the app id) */
+const LEGACY_LOGIN_ITEM_NAMES = ['dev.babum.apps.sshfs-win-manager']
+
+function applyLoginItemSettings(): void {
+  // only for the installed app (in development it would register the electron binary), and never
+  // for test instances
+  if (!app.isPackaged || process.env.SSHFS_WIN_MANAGER_APPDATA) return
+
+  const registered = app.getLoginItemSettings({ args: ['--systray'] }).launchItems ?? []
+  const isRegistered = (name: string): boolean => registered.some((item) => item.name === name)
+
+  // otherwise the app is started twice at login, and disabling autostart would not stop it
+  for (const name of LEGACY_LOGIN_ITEM_NAMES) {
+    if (isRegistered(name)) {
+      app.setLoginItemSettings({ openAtLogin: false, name, args: ['--systray'] })
+    }
+  }
+
+  // only write when it differs: writing also re-enables an entry disabled in the Task Manager
+  if (isRegistered(LOGIN_ITEM_NAME) !== settings.startupWithOS) {
+    app.setLoginItemSettings({
+      openAtLogin: settings.startupWithOS,
+      name: LOGIN_ITEM_NAME,
+      args: ['--systray']
+    })
+  }
 }
 
 function loadPreferredMountPoints(): Record<string, string> {
@@ -141,7 +163,10 @@ if (!app.requestSingleInstanceLock()) {
 } else {
   app.setAppUserModelId('dev.babum.apps.sshfs-win-manager')
 
-  app.on('second-instance', () => showWindow())
+  // a second start from autostart (--systray) must not pop up the window
+  app.on('second-instance', (_event, argv) => {
+    if (!argv.includes('--systray')) showWindow()
+  })
 
   app
     .whenReady()
@@ -156,9 +181,22 @@ if (!app.requestSingleInstanceLock()) {
       // leftovers of a crash: nothing is mounted yet
       removeAllIdentityFiles()
 
-      connections = loadConnections()
-      settings = loadSettings()
+      const loaded = loadConnections()
+      const loadedSettings = loadSettings()
+
+      connections = loaded.connections
+      settings = loadedSettings ?? { ...DEFAULT_SETTINGS }
       preferredMountPoints = loadPreferredMountPoints()
+
+      if (loaded.unreadableBackup) {
+        dialog.showErrorBox(
+          'SSHFS-Win Manager',
+          'The saved connections could not be decrypted (e.g. after the Windows password was ' +
+            'reset by an administrator, or the user profile was moved to another computer).\n\n' +
+            'Please enter the connections again. The old data was kept as:\n' +
+            loaded.unreadableBackup
+        )
+      }
 
       const manager = new ConnectionManager({
         getConnections: () => connections,
@@ -168,7 +206,13 @@ if (!app.requestSingleInstanceLock()) {
           if (preferredMountPoints[id] === mountPoint) return
 
           preferredMountPoints[id] = mountPoint
-          writeData('mountpoints', JSON.stringify(preferredMountPoints, null, 2))
+
+          // only a preference: a failure must never affect the mount
+          try {
+            writeData('mountpoints', JSON.stringify(preferredMountPoints, null, 2))
+          } catch (error) {
+            console.error('could not save the drive letter:', error)
+          }
         },
         notify,
         onStateChange: (states, summary) => {
@@ -179,19 +223,29 @@ if (!app.requestSingleInstanceLock()) {
       })
 
       // the renderer saves the stores; keep the main process copies up to date
-      onDataChanged((name) => {
+      // (from the written data: reading the file back could fail, and an empty list would
+      // unmount every drive)
+      onDataChanged((name, data) => {
         if (name === 'connections') {
-          connections = loadConnections()
-          manager.onConnectionsChanged()
+          const changed = parseConnections(data)
+
+          if (changed) {
+            connections = changed
+            manager.onConnectionsChanged()
+          }
         }
 
         if (name === 'settings') {
-          const startupWithOS = settings.startupWithOS
+          const changed = loadSettings(data)
 
-          settings = loadSettings()
+          if (changed) {
+            const startupWithOS = settings.startupWithOS
 
-          if (settings.startupWithOS !== startupWithOS) {
-            applyLoginItemSettings()
+            settings = changed
+
+            if (settings.startupWithOS !== startupWithOS) {
+              applyLoginItemSettings()
+            }
           }
         }
       })
@@ -202,7 +256,10 @@ if (!app.requestSingleInstanceLock()) {
 
       createWindow(!startHidden)
 
-      applyLoginItemSettings()
+      // with unreadable settings the default (no autostart) would remove the autostart entry
+      if (loadedSettings) {
+        applyLoginItemSettings()
+      }
 
       // connect as soon as the network is available (e.g. computer started without network)
       let online = net.isOnline()

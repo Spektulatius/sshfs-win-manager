@@ -24,6 +24,15 @@ export function isFatal(error: unknown): boolean {
   return (error as { fatal?: boolean } | null)?.fatal === true
 }
 
+/** The server rejected the credentials (may be temporary, e.g. while the server is starting) */
+export class AuthError extends FatalError {
+  readonly auth = true
+}
+
+export function isAuthError(error: unknown): boolean {
+  return (error as { auth?: boolean } | null)?.auth === true
+}
+
 export interface SpawnOptions {
   /** PIDs of sshfs processes owned by the manager: never killed as orphans */
   getExcludedPids: () => number[]
@@ -70,7 +79,13 @@ export function buildArgs(
     `${conn.username}@${conn.host}:${conn.remotePath || '/'}`,
     mountPoint,
     `-p${parseInt(conn.port) || 22}`,
-    `-ovolname=${(conn.name || conn.host).substring(0, 32)}`,
+    // commas would split the -o option list
+    `-ovolname=${
+      (conn.name || conn.host)
+        .replace(/[,=\\]/g, ' ')
+        .trim()
+        .substring(0, 32) || conn.host
+    }`,
     '-odebug',
     '-ologlevel=debug1',
     '-oStrictHostKeyChecking=no',
@@ -142,12 +157,21 @@ function writeIdentityFile(conn: Connection): string {
 }
 
 export function removeIdentityFile(connectionId: string): void {
-  rmSync(identityFilePath(connectionId), { force: true })
+  try {
+    rmSync(identityFilePath(connectionId), { force: true, maxRetries: 3, retryDelay: 100 })
+  } catch (error) {
+    console.error('removing the temporary key file failed:', error)
+  }
 }
 
 /** Removes all temporary key files (at startup nothing is mounted) */
 export function removeAllIdentityFiles(): void {
-  rmSync(keysDir(), { recursive: true, force: true })
+  try {
+    rmSync(keysDir(), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+  } catch (error) {
+    // never fatal: leftovers are removed on the next start
+    console.error('removing temporary key files failed:', error)
+  }
 }
 
 function runPowerShell(script: string, timeout = 20000): Promise<string> {
@@ -218,12 +242,16 @@ interface SshfsProcessInfo {
 
 /** Returns all running sshfs.exe processes */
 export async function getSshfsProcesses(): Promise<SshfsProcessInfo[]> {
+  // the parent counts as alive only if it started before the sshfs process (Windows reuses PIDs)
   const script =
     "$ErrorActionPreference = 'Stop'; " +
+    '$started = @{}; ' +
+    'Get-WmiObject Win32_Process | ForEach-Object { $started[[int]$_.ProcessId] = $_.CreationDate }; ' +
     'Get-WmiObject Win32_Process -Filter "Name=\'sshfs.exe\'" | ' +
     'Sort-Object CreationDate | ' +
     'ForEach-Object { ' +
-    '$alive = [int][bool](Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue); ' +
+    '$parentStarted = $started[[int]$_.ParentProcessId]; ' +
+    '$alive = [int]($parentStarted -ne $null -and $parentStarted -le $_.CreationDate); ' +
     '[string]$_.ProcessId + [char]9 + $alive + [char]9 + $_.CommandLine }'
 
   const stdout = await runPowerShell(script)
@@ -445,22 +473,29 @@ export function spawnSshfs(
         child.stdin.write((password ?? '') + '\n')
       }
 
+      // after mounting, the debug output (one line per file operation) is no longer logged
+      let mounted = false
+
       child.stdout.on('data', (data) => {
-        log(conn, 'stdout:', data.toString())
+        if (!mounted) log(conn, 'stdout:', data.toString())
       })
 
       let debugOutput = ''
       let lastDebugMessage = ''
 
       child.stderr.on('data', (data) => {
-        const text = data.toString().trim()
+        const raw = data.toString()
+        const text = raw.trim()
 
-        log(conn, 'stderr:', text)
+        if (!mounted) log(conn, 'stderr:', text)
 
-        debugOutput = (debugOutput + text).slice(-512)
-        lastDebugMessage = text
+        // untrimmed: the start message may be split across two chunks
+        debugOutput = (debugOutput + raw).slice(-512)
 
-        if (text.includes('service sshfs has been started')) {
+        if (text) lastDebugMessage = text
+
+        if (!mounted && debugOutput.includes('service sshfs has been started')) {
+          mounted = true
           resolveAndRelease(child)
         }
       })
@@ -483,7 +518,7 @@ export function spawnSshfs(
 
         if (debugOutput.includes('Permission denied')) {
           rejectAndRelease(
-            new FatalError(
+            new AuthError(
               conn.authMethod === 'password' || conn.authMethod === 'request-password'
                 ? 'Invalid user name or password'
                 : 'Invalid user name or key'

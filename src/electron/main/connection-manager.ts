@@ -1,10 +1,22 @@
 import { Connection, ConnectionState, ConnectionStatus } from '../../shared/connection'
 import { Settings } from '../../shared/settings'
 import { ProcessManager } from './process-manager'
-import { isFatal, isHostReachable, probeMount, removeIdentityFile } from './sshfs-process'
+import {
+  isAuthError,
+  isFatal,
+  isHostReachable,
+  probeMount,
+  removeIdentityFile
+} from './sshfs-process'
 
 /** Delays (in seconds) between automatic connection attempts. The last value repeats forever. */
 const RETRY_DELAYS = [5, 10, 20, 30, 60]
+
+/**
+ * Delay (in seconds) between attempts after the server rejected stored credentials: it may only be
+ * temporary (server still starting), but frequent attempts could lock the account (fail2ban etc.)
+ */
+const AUTH_RETRY_DELAY = 300
 
 /** Delay before retrying when the network came back or the system resumed */
 const NETWORK_CHANGE_RETRY_DELAY = 3000
@@ -45,6 +57,10 @@ interface Keeper {
   passwordRequested: boolean
   /** A running unmount (disconnect or remount) */
   terminating: Promise<void> | null
+  /** Credentials were rejected: retry slowly, not on network changes */
+  authBackoff: boolean
+  /** The network came back during an attempt: retry soon if it fails */
+  retryNow: boolean
   pid: number | null
   status: ConnectionStatus
   statusMessage: string
@@ -117,6 +133,8 @@ export class ConnectionManager {
     keeper.attempt = 0
     keeper.outageNotified = false
     keeper.lastFallbackMountPoint = null
+    keeper.authBackoff = false
+    keeper.retryNow = false
 
     if (options.password !== undefined) {
       keeper.password = options.password
@@ -289,6 +307,8 @@ export class ConnectionManager {
         lastFallbackMountPoint: null,
         passwordRequested: false,
         terminating: null,
+        authBackoff: false,
+        retryNow: false,
         pid: null,
         status: 'disconnected',
         statusMessage: '',
@@ -389,115 +409,141 @@ export class ConnectionManager {
 
     this.processManager
       .create(conn, keeper.password ?? conn.password ?? '', preferred)
-      .then(({ pid, mountPoint }) => {
-        keeper.busy = false
-
-        const c = this.getConn(connectionId)
-
-        if (!c || !keeper.wanted) {
-          // cancelled or deleted in the meantime
-          void this.processManager.terminate(pid)
-          this.setStatus(connectionId, 'disconnected')
-          return
-        }
-
-        keeper.pid = pid
-        keeper.activeMountPoint = mountPoint
-        keeper.autoRetry = !!c.reconnect
-
-        this.pidOwners.set(pid, connectionId)
-
-        if (c.automaticMountPoint) {
-          this.deps.setPreferredMountPoint(connectionId, mountPoint)
-        }
-
-        this.setStatus(connectionId, 'connected')
-
-        const fellBack =
-          !c.automaticMountPoint &&
-          c.mountPoint.toUpperCase().substring(0, 2) !== mountPoint.toUpperCase()
-
-        // report a fallback letter once, not again on every automatic reconnect
-        if (fellBack && keeper.lastFallbackMountPoint !== mountPoint) {
-          this.deps.notify(
-            `'${c.name}': drive letter ${c.mountPoint} is in use, mounted as ${mountPoint} instead`,
-            true
-          )
-        }
-
-        keeper.lastFallbackMountPoint = fellBack ? mountPoint : null
-
-        // reset the backoff and report the recovery only once the connection proved to be stable
-        this.clearStableTimer(keeper)
-
-        keeper.stableTimer = setTimeout(() => {
-          keeper.stableTimer = null
-
-          if (keeper.status === 'connected' && keeper.pid === pid) {
-            keeper.attempt = 0
-
-            if (keeper.outageNotified) {
-              keeper.outageNotified = false
-
-              this.deps.notify(`'${c.name}' is connected again (${mountPoint})`)
-              this.emitStateChange()
-            }
-          }
-        }, STABLE_CONNECTION_TIME)
-
-        this.startHealthCheck(connectionId)
-      })
-      .catch((error: Error) => {
-        keeper.busy = false
-
-        const c = this.getConn(connectionId)
-        const message = error?.message ?? String(error)
-
-        keeper.pid = null
-        keeper.activeMountPoint = null
-
-        if (!c) {
-          this.setStatus(connectionId, 'disconnected')
-          return
-        }
-
-        if (
-          keeper.wanted &&
-          keeper.autoRetry &&
-          !isFatal(error) &&
-          !this.processManager.shuttingDown
-        ) {
-          if (!keeper.outageNotified) {
-            keeper.outageNotified = true
-
-            this.deps.notify(
-              `Can't connect to '${c.name}': ${message}\nRetrying automatically in the background.`,
-              true
-            )
-          }
-
-          this.scheduleRetry(connectionId, message)
-        } else {
-          const wasWanted = keeper.wanted
-
-          keeper.wanted = false
-          keeper.outageNotified = false
-
-          // a wrong password must be asked for again next time
-          if (c.authMethod === 'request-password') {
-            keeper.password = null
-          }
-
-          this.setStatus(connectionId, 'disconnected', wasWanted ? message : '')
-
-          if (wasWanted && !this.processManager.shuttingDown) {
-            this.deps.notify(`Can't connect to '${c.name}': ${message}`, true)
-          }
-        }
-      })
+      .then(
+        ({ pid, mountPoint }) => this.onMounted(connectionId, pid, mountPoint),
+        (error: Error) => this.onConnectFailed(connectionId, error)
+      )
+      .catch((error) => console.error(`{${connectionId}}`, 'internal error:', error))
   }
 
-  private scheduleRetry(connectionId: string, reason = ''): void {
+  private onMounted(connectionId: string, pid: number, mountPoint: string): void {
+    const keeper = this.getKeeper(connectionId)
+
+    keeper.busy = false
+    keeper.authBackoff = false
+    keeper.retryNow = false
+
+    const c = this.getConn(connectionId)
+
+    if (!c || !keeper.wanted) {
+      // cancelled or deleted in the meantime
+      void this.processManager.terminate(pid)
+      this.setStatus(connectionId, 'disconnected')
+      return
+    }
+
+    keeper.pid = pid
+    keeper.activeMountPoint = mountPoint
+    keeper.autoRetry = !!c.reconnect
+
+    this.pidOwners.set(pid, connectionId)
+
+    if (c.automaticMountPoint) {
+      this.deps.setPreferredMountPoint(connectionId, mountPoint)
+    }
+
+    this.setStatus(connectionId, 'connected')
+
+    const fellBack =
+      !c.automaticMountPoint &&
+      c.mountPoint.toUpperCase().substring(0, 2) !== mountPoint.toUpperCase()
+
+    // report a fallback letter once, not again on every automatic reconnect
+    if (fellBack && keeper.lastFallbackMountPoint !== mountPoint) {
+      this.deps.notify(
+        `'${c.name}': drive letter ${c.mountPoint} is in use, mounted as ${mountPoint} instead`,
+        true
+      )
+    }
+
+    keeper.lastFallbackMountPoint = fellBack ? mountPoint : null
+
+    // reset the backoff and report the recovery only once the connection proved to be stable
+    this.clearStableTimer(keeper)
+
+    keeper.stableTimer = setTimeout(() => {
+      keeper.stableTimer = null
+
+      if (keeper.status === 'connected' && keeper.pid === pid) {
+        keeper.attempt = 0
+
+        if (keeper.outageNotified) {
+          keeper.outageNotified = false
+
+          this.deps.notify(`'${c.name}' is connected again (${mountPoint})`)
+          this.emitStateChange()
+        }
+      }
+    }, STABLE_CONNECTION_TIME)
+
+    this.startHealthCheck(connectionId)
+  }
+
+  private onConnectFailed(connectionId: string, error: Error): void {
+    const keeper = this.getKeeper(connectionId)
+
+    keeper.busy = false
+
+    const c = this.getConn(connectionId)
+    const message = error?.message ?? String(error)
+
+    keeper.pid = null
+    keeper.activeMountPoint = null
+
+    if (!c) {
+      this.setStatus(connectionId, 'disconnected')
+      return
+    }
+
+    const retryAuth = isAuthError(error) && c.authMethod !== 'request-password' && keeper.autoRetry
+
+    if (
+      keeper.wanted &&
+      keeper.autoRetry &&
+      (!isFatal(error) || retryAuth) &&
+      !this.processManager.shuttingDown
+    ) {
+      if (!keeper.outageNotified) {
+        keeper.outageNotified = true
+
+        this.deps.notify(
+          `Can't connect to '${c.name}': ${message}\n` +
+            (retryAuth
+              ? `Retrying every ${AUTH_RETRY_DELAY / 60} minutes. Check the password if this persists.`
+              : 'Retrying automatically in the background.'),
+          true
+        )
+      }
+
+      keeper.authBackoff = retryAuth
+
+      // the network came back while this attempt was running: start the backoff again
+      if (keeper.retryNow) {
+        keeper.retryNow = false
+        keeper.attempt = 0
+      }
+
+      this.scheduleRetry(connectionId, message, retryAuth ? AUTH_RETRY_DELAY : undefined)
+    } else {
+      const wasWanted = keeper.wanted
+
+      keeper.wanted = false
+      keeper.outageNotified = false
+
+      // a wrong password must be asked for again next time
+      if (c.authMethod === 'request-password') {
+        keeper.password = null
+      }
+
+      this.setStatus(connectionId, 'disconnected', wasWanted ? message : '')
+
+      if (wasWanted && !this.processManager.shuttingDown) {
+        this.deps.notify(`Can't connect to '${c.name}': ${message}`, true)
+      }
+    }
+  }
+
+  private scheduleRetry(connectionId: string, reason = '', fixedDelay?: number): void {
     const keeper = this.getKeeper(connectionId)
 
     this.clearRetry(keeper)
@@ -506,7 +552,7 @@ export class ConnectionManager {
       return
     }
 
-    const delay = RETRY_DELAYS[Math.min(keeper.attempt, RETRY_DELAYS.length - 1)]
+    const delay = fixedDelay ?? RETRY_DELAYS[Math.min(keeper.attempt, RETRY_DELAYS.length - 1)]
 
     keeper.attempt++
 
@@ -544,10 +590,20 @@ export class ConnectionManager {
 
   private retryWaitingConnections(reason: string): void {
     for (const [id, keeper] of this.keepers) {
-      // connections waiting for a password stay waiting
-      if (keeper.wanted && !keeper.busy && keeper.status === 'waiting' && keeper.retryTimer) {
+      // connections waiting for a password stay waiting; rejected credentials keep their slow pace
+      if (!keeper.wanted || keeper.passwordRequested || keeper.authBackoff) continue
+
+      if (keeper.busy) {
+        // the running attempt may have started without network: retry soon if it fails
+        keeper.retryNow = true
+        continue
+      }
+
+      if (keeper.status === 'waiting' && keeper.retryTimer) {
         console.log(`{${id}}`, `${reason}: retrying now`)
 
+        keeper.attempt = 0
+        this.clearRetry(keeper)
         this.attemptConnect(id)
       }
     }
